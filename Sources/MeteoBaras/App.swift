@@ -5,23 +5,45 @@ class App: NSObject, NSApplicationDelegate {
 
     private let statusBarManager = StatusBarManager()
     private let locationUpdater = LocationUpdater()
+    private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
-        // Show Vilnius immediately so the status bar isn't empty while we
-        // wait on the location permission prompt / a location fix.
-        let vilnius = Place(
-            code: "vilnius",
-            name: "Vilnius",
-            coordinates: Coordinates(latitude: 54.68705, longitude: 25.28291)
-        )
-        statusBarManager.updateFor(place: vilnius)
-
-        locationUpdater.start { [weak statusBarManager] place in
+        statusBarManager.onRequestLocation = { [weak locationUpdater] in
             Task { @MainActor in
-                statusBarManager?.updateFor(place: place)
+                locationUpdater?.requestFreshLocation()
             }
+        }
+
+        locationUpdater.onPlaceUpdate = { [weak statusBarManager] place in
+            Task { @MainActor in
+                statusBarManager?.handleLocatedPlace(place)
+            }
+        }
+
+        locationUpdater.onStatusChange = { [weak statusBarManager] status in
+            Task { @MainActor in
+                statusBarManager?.handleLocationStatus(status)
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak statusBarManager] _ in
+            Task { @MainActor in
+                statusBarManager?.refreshWeather()
+            }
+        }
+
+        locationUpdater.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 }

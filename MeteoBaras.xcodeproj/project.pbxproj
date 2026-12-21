@@ -230,6 +230,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = MeteoBaras/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSLocationUsageDescription = "MeteoBaras uses your location to show weather for the nearest city.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "MeteoBaras needs your location to show weather for your area.";
 				INFOPLIST_KEY_NSSupportsAutomaticGraphicsSwitching = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -256,6 +257,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = MeteoBaras/Info.plist;
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_KEY_NSLocationUsageDescription = "MeteoBaras uses your location to show weather for the nearest city.";
 				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "MeteoBaras needs your location to show weather for your area.";
 				INFOPLIST_KEY_NSSupportsAutomaticGraphicsSwitching = YES;
 				LD_RUNPATH_SEARCH_PATHS = (

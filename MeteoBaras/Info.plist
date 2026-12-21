@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>NSLocationUsageDescription</key>
+    <string>MeteoBaras uses your location to show weather for the nearest city.</string>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>MeteoBaras needs your location to show weather for your area.</string>
     <key>LSUIElement</key>
