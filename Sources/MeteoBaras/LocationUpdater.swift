@@ -10,7 +10,7 @@ enum LocationStatus: Sendable, Equatable {
     case failed(String)
 }
 
-/// Resolves the user's location to the nearest weather place and keeps it updated as they move.
+/// Resolves the user's location to the nearest weather place each time a fresh location is requested.
 @MainActor
 final class LocationUpdater: NSObject, CLLocationManagerDelegate {
 
@@ -71,8 +71,10 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
     }
 
     private func startContinuousUpdatesIfNeeded() {
-        manager.desiredAccuracy = kCLLocationAccuracyKilometer
-        manager.distanceFilter = 1000
+        // With kilometer accuracy and a 1 km filter, macOS often withheld its
+        // cached fix, leaving the app without a location for minutes.
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.distanceFilter = kCLDistanceFilterNone
         manager.pausesLocationUpdatesAutomatically = false
         guard !isUpdating else { return }
         manager.startUpdatingLocation()
@@ -179,15 +181,19 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
 
         // CoreLocation on macOS may hand back a cached fix (often minutes or
         // hours old) before any newer one. Use any valid fix so the app does
-        // not sit on "Locating…", and keep continuous updates running so a
-        // newer fix can replace it when the city changes.
+        // not sit on "Locating…", but keep updates running until a recent one
+        // arrives. The periodic refresh starts them again.
         let horizontalAccuracy = location.horizontalAccuracy
         guard horizontalAccuracy > 0, horizontalAccuracy <= 5000 else { return }
 
         let latitude = location.coordinate.latitude
         let longitude = location.coordinate.longitude
+        let isRecent = -location.timestamp.timeIntervalSinceNow < 5 * 60
 
         Task { @MainActor [weak self] in
+            if isRecent {
+                self?.stopContinuousUpdates()
+            }
             self?.resolveNearestPlace(latitude: latitude, longitude: longitude)
         }
     }
