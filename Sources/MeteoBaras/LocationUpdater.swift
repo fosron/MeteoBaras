@@ -35,6 +35,13 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
         applyAuthorizationState()
     }
 
+    /// Stops location work and discards results from any in-flight lookup.
+    func stop() {
+        startRequested = false
+        requestGeneration += 1
+        stopContinuousUpdates()
+    }
+
     /// Re-checks authorization and restarts updates to refresh the location.
     func requestFreshLocation() {
         startRequested = true
@@ -64,8 +71,8 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
     }
 
     private func startContinuousUpdatesIfNeeded() {
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        manager.distanceFilter = kCLDistanceFilterNone
+        manager.desiredAccuracy = kCLLocationAccuracyKilometer
+        manager.distanceFilter = 1000
         manager.pausesLocationUpdatesAutomatically = false
         guard !isUpdating else { return }
         manager.startUpdatingLocation()
@@ -116,6 +123,7 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
     // MARK: - Resolution
 
     private func resolveNearestPlace(latitude: Double, longitude: Double) {
+        guard startRequested else { return }
         requestGeneration += 1
         let generation = requestGeneration
         let coordinates = Coordinates(latitude: latitude, longitude: longitude)
@@ -133,11 +141,19 @@ final class LocationUpdater: NSObject, CLLocationManagerDelegate {
             } catch {
                 guard let self, self.requestGeneration == generation else { return }
                 self.report(.failed(error.localizedDescription))
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(60))
+                    guard !Task.isCancelled, let self,
+                          self.requestGeneration == generation,
+                          self.startRequested else { return }
+                    self.resolveNearestPlace(latitude: latitude, longitude: longitude)
+                }
             }
         }
     }
 
     private func handleLocationFailure(isDenied: Bool, message: String) {
+        guard startRequested else { return }
         if isDenied {
             stopContinuousUpdates()
             report(.denied)

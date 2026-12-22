@@ -16,6 +16,12 @@ class App: NSObject, NSApplicationDelegate {
             }
         }
 
+        statusBarManager.onStopLocationUpdates = { [weak locationUpdater] in
+            Task { @MainActor in
+                locationUpdater?.stop()
+            }
+        }
+
         locationUpdater.onPlaceUpdate = { [weak statusBarManager] place in
             Task { @MainActor in
                 statusBarManager?.handleLocatedPlace(place)
@@ -38,7 +44,9 @@ class App: NSObject, NSApplicationDelegate {
             }
         }
 
-        locationUpdater.start()
+        if !statusBarManager.isUsingManualCity {
+            locationUpdater.start()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

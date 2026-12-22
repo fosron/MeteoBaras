@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "MeteoBaras",
             path: "Sources/MeteoBaras"
+        ),
+        .testTarget(
+            name: "MeteoBarasTests",
+            dependencies: ["MeteoBaras"],
+            path: "Tests/MeteoBarasTests"
         )
     ]
 )

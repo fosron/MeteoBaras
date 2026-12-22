@@ -3,19 +3,22 @@ import ServiceManagement
 
 /// Manages the status bar item and its menu.
 @MainActor
-class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+class StatusBarManager: NSObject, NSMenuDelegate, NSMenuItemValidation, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
 
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let weatherService = WeatherService.shared
     private var currentPlaceCode: String?
     private var currentPlaceName: String = ""
+    private var currentPlaceCoordinates: Coordinates?
     private var manualOverride = false
     private var locationStatus: LocationStatus?
     private var latestForecasts: [ForecastTimestamp]?
     private var latestObservation: Observation?
     private var latestDataPlaceCode: String?
+    private var weatherError: String?
     private var weatherTask: Task<Void, Never>?
+    private var retryTask: Task<Void, Never>?
     private var autoRefreshTask: Task<Void, Never>?
     private var placesTask: Task<Void, Never>?
     private var cachedPlaces: [Place] = []
@@ -31,6 +34,7 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
     private var cityChooseButton: NSButton?
     private var filteredPlaces: [Place] = []
     private static let autoRefreshInterval: Duration = .seconds(15 * 60)
+    private static let retryInterval: Duration = .seconds(60)
     private static let manualPlaceDefaultsKey = "manualPlace"
     // SMAppService's status check goes over XPC and can be slow, especially
     // for ad-hoc-signed builds, so it's read once in the background instead
@@ -39,6 +43,10 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
 
     /// Asks the app/location updater to resolve the current location.
     var onRequestLocation: (() -> Void)?
+    /// Asks the app/location updater to stop location updates.
+    var onStopLocationUpdates: (() -> Void)?
+
+    var isUsingManualCity: Bool { manualOverride }
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -103,19 +111,19 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
 
         if currentPlaceCode == nil {
             updateStatusBarForLocationStatus(status)
-            scheduleMenuRebuild(verifyingPlaceCode: nil)
-        } else {
-            // Keep already-shown weather in place; the header stays normal.
-            scheduleMenuRebuild(verifyingPlaceCode: currentPlaceCode)
         }
+        scheduleMenuRebuild(verifyingPlaceCode: currentPlaceCode)
     }
 
     /// Requests a fresh location and refreshes weather for the current place, if any.
     @objc func refreshWeather() {
-        onRequestLocation?()
+        if !manualOverride {
+            onRequestLocation?()
+        }
         guard let placeCode = currentPlaceCode else {
             weatherTask?.cancel()
-            weatherTask = nil
+            retryTask?.cancel()
+            retryTask = nil
             return
         }
         startWeatherFetch(for: placeCode)
@@ -177,11 +185,15 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
 
     private func applyPlace(_ place: Place) {
         weatherTask?.cancel()
+        retryTask?.cancel()
+        retryTask = nil
         currentPlaceCode = place.code
         currentPlaceName = place.name
+        currentPlaceCoordinates = place.coordinates
         latestForecasts = nil
         latestObservation = nil
         latestDataPlaceCode = nil
+        weatherError = nil
 
         showPlaceholder(tooltip: "Loading weather…")
 
@@ -192,6 +204,7 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
     private func selectManualPlace(_ place: Place) {
         manualOverride = true
         Self.persistManualPlace(place)
+        onStopLocationUpdates?()
         applyPlace(place)
     }
 
@@ -216,16 +229,41 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         return currentPlaceName
     }
 
-    private var headerSubtitle: String {
-        guard currentPlaceCode == nil, !manualOverride else {
-            return "Weather from meteo.lt"
-        }
+    private var locationFailureMessage: String? {
+        guard !manualOverride else { return nil }
         switch locationStatus {
-        case .denied, .restricted, .servicesDisabled, .failed:
+        case .denied:
+            return "Location access denied — choose a city"
+        case .restricted:
+            return "Location access restricted — choose a city"
+        case .servicesDisabled:
+            return "Location Services disabled — choose a city"
+        case .failed:
             return "Location unavailable — choose a city"
         default:
-            return "Weather from meteo.lt"
+            return nil
         }
+    }
+
+    private var hasWeatherDataForCurrentPlace: Bool {
+        currentPlaceCode != nil &&
+            latestDataPlaceCode == currentPlaceCode &&
+            latestForecasts != nil
+    }
+
+    private var headerSubtitle: String {
+        var parts: [String] = []
+        if let locationFailureMessage {
+            parts.append(locationFailureMessage)
+        }
+        if let weatherError, currentPlaceCode != nil {
+            if hasWeatherDataForCurrentPlace {
+                parts.append("Outdated — could not update")
+            } else {
+                parts.append("Could not update — \(weatherError)")
+            }
+        }
+        return parts.isEmpty ? "Weather from meteo.lt" : parts.joined(separator: " · ")
     }
 
     private func buildMenu() {
@@ -239,7 +277,9 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         menu.addItem(.separator())
 
         if currentPlaceCode != nil {
-            let forecasts = latestDataPlaceCode == currentPlaceCode ? latestForecasts : nil
+            let forecasts = latestDataPlaceCode == currentPlaceCode
+                ? latestForecasts.map { WeatherFormatting.filterForecasts($0) }
+                : nil
             let observation = latestDataPlaceCode == currentPlaceCode ? latestObservation : nil
 
             // Current conditions
@@ -557,7 +597,12 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
             ])
             cell = newCell
         }
-        cell.textField?.stringValue = filteredPlaces[row].name
+        let place = filteredPlaces[row]
+        if let division = place.administrativeDivision, !division.isEmpty {
+            cell.textField?.stringValue = "\(place.name) — \(division)"
+        } else {
+            cell.textField?.stringValue = place.name
+        }
         return cell
     }
 
@@ -594,6 +639,11 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         subLabel.isEditable = false
         subLabel.isBordered = false
         subLabel.drawsBackground = false
+        subLabel.alignment = .center
+        subLabel.lineBreakMode = .byWordWrapping
+        subLabel.maximumNumberOfLines = 0
+        subLabel.usesSingleLineMode = false
+        subLabel.preferredMaxLayoutWidth = 196
         
         stackView.addArrangedSubview(label)
         stackView.addArrangedSubview(subLabel)
@@ -667,7 +717,7 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         let mainRow = iconTextRow(
             symbol: WeatherConditionIcon.sfSymbol(for: conditionCode),
             iconColor: NSColor.labelColor,
-            text: String(format: "%.0f°C", forecast.airTemperature ?? 0),
+            text: forecast.airTemperature.map { TemperatureFormat.celsius($0) } ?? "—",
             font: mainFont,
             textColor: NSColor.labelColor,
             iconSize: 22,
@@ -687,8 +737,9 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         conditionLabel.isBordered = false
         conditionLabel.drawsBackground = false
 
-        let feelsLikeValue = observation?.feelsLikeTemperature ?? forecast.feelsLikeTemperature ?? forecast.airTemperature ?? 0
-        let feelsLike = NSTextField(labelWithString: "Feels like \(String(format: "%.0f", feelsLikeValue))°C")
+        let feelsLikeValue = observation?.feelsLikeTemperature ?? forecast.feelsLikeTemperature ?? forecast.airTemperature
+        let feelsLikeText = feelsLikeValue.map { "Feels like \(TemperatureFormat.celsius($0))" } ?? "Feels like —"
+        let feelsLike = NSTextField(labelWithString: feelsLikeText)
         feelsLike.font = NSFont.systemFont(ofSize: 11)
         feelsLike.textColor = NSColor.secondaryLabelColor
         feelsLike.isEditable = false
@@ -798,7 +849,7 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         stack.alignment = .centerY
         stack.spacing = 6
 
-        let timeLabel = NSTextField(labelWithString: formatTime(forecast.forecastTimeUtc))
+        let timeLabel = NSTextField(labelWithString: WeatherFormatting.formatTime(forecast.forecastTimeUtc))
         timeLabel.font = NSFont.systemFont(ofSize: 11)
         timeLabel.textColor = NSColor.secondaryLabelColor
         timeLabel.isEditable = false
@@ -808,7 +859,7 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         let tempRow = iconTextRow(
             symbol: WeatherConditionIcon.sfSymbol(for: forecast.conditionCode),
             iconColor: NSColor.labelColor,
-            text: forecast.airTemperature.map { String(format: "%.0f°", $0) } ?? "—",
+            text: forecast.airTemperature.map { TemperatureFormat.degrees($0) } ?? "—",
             font: NSFont.systemFont(ofSize: 12, weight: .medium),
             textColor: NSColor.labelColor,
             iconSize: 16,
@@ -825,11 +876,55 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
 
     private func startWeatherFetch(for placeCode: String) {
         weatherTask?.cancel()
+        retryTask?.cancel()
+        retryTask = nil
         guard currentPlaceCode == placeCode else { return }
         weatherTask = Task { [weak self] in
             guard let self else { return }
             await self.updateWeather(for: placeCode)
         }
+    }
+
+    private func scheduleWeatherRetry(for placeCode: String) {
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.retryInterval)
+            guard !Task.isCancelled, let self else { return }
+            guard self.currentPlaceCode == placeCode else { return }
+            self.retryTask = nil
+            self.startWeatherFetch(for: placeCode)
+        }
+    }
+
+    private func updateStatusBarWeather(forecasts: [ForecastTimestamp], observation: Observation?, outdated: Bool = false) {
+        if let first = forecasts.first, let temperature = first.airTemperature {
+            let tempText = TemperatureFormat.celsius(temperature)
+            let conditionCode = observation?.conditionCode ?? first.conditionCode
+            var tooltip = currentPlaceName.isEmpty ? tempText : "\(currentPlaceName): \(tempText)"
+            if outdated {
+                tooltip += " (outdated)"
+            }
+            updateStatusBar(
+                icon: WeatherConditionIcon.sfSymbol(for: conditionCode),
+                text: tempText,
+                tooltip: tooltip
+            )
+        } else {
+            var tooltip = currentPlaceName.isEmpty
+                ? "Weather unavailable"
+                : "\(currentPlaceName): weather unavailable"
+            if outdated {
+                tooltip += " (outdated)"
+            }
+            showPlaceholder(tooltip: tooltip)
+        }
+    }
+
+    private func freshObservation(_ observation: Observation?) -> Observation? {
+        guard let observation,
+              let observationDate = WeatherFormatting.parseUTC(observation.observationTimeUtc),
+              Date().timeIntervalSince(observationDate) <= 2 * 60 * 60 else { return nil }
+        return observation
     }
 
     private func updateWeather(for placeCode: String) async {
@@ -838,58 +933,52 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         do {
             let forecast = try await weatherService.fetchForecast(for: placeCode)
             guard !Task.isCancelled, currentPlaceCode == placeCode else { return }
+            let forecasts = WeatherFormatting.filterForecasts(forecast.forecastTimestamps)
 
-            if let first = forecast.forecastTimestamps.first, let temperature = first.airTemperature {
-                let tempText = String(format: "%.0f°C", temperature)
-                updateStatusBar(
-                    icon: WeatherConditionIcon.sfSymbol(for: first.conditionCode),
-                    text: tempText,
-                    tooltip: tempText
-                )
-            } else {
-                showPlaceholder(tooltip: "Weather unavailable")
+            if latestDataPlaceCode != placeCode {
+                updateStatusBarWeather(forecasts: forecasts, observation: nil)
             }
 
             var observation: Observation?
-            if let obs = try? await fetchObservation(for: placeCode) {
-                observation = obs
+            if let coordinates = currentPlaceCoordinates {
+                observation = await fetchObservation(coordinates: coordinates)
             }
             guard !Task.isCancelled, currentPlaceCode == placeCode else { return }
 
-            latestForecasts = forecast.forecastTimestamps
+            weatherError = nil
+            latestForecasts = forecasts
             latestObservation = observation
             latestDataPlaceCode = placeCode
+            updateStatusBarWeather(forecasts: forecasts, observation: observation)
+
             scheduleMenuRebuild(verifyingPlaceCode: placeCode)
         } catch {
             guard !Task.isCancelled, currentPlaceCode == placeCode else { return }
-            latestForecasts = nil
-            latestObservation = nil
-            latestDataPlaceCode = nil
-            showPlaceholder(
-                icon: "exclamationmark.triangle.fill",
-                tooltip: "Weather unavailable — \(error.localizedDescription)"
-            )
+            weatherError = error.localizedDescription
+            if latestDataPlaceCode == placeCode, let retainedForecasts = latestForecasts {
+                let forecasts = WeatherFormatting.filterForecasts(retainedForecasts)
+                let observation = freshObservation(latestObservation)
+                latestObservation = observation
+                updateStatusBarWeather(forecasts: forecasts, observation: observation, outdated: true)
+            } else {
+                let base = "Weather unavailable — \(error.localizedDescription)"
+                let tooltip = currentPlaceName.isEmpty ? base : "\(currentPlaceName): \(base)"
+                showPlaceholder(
+                    icon: "exclamationmark.triangle.fill",
+                    tooltip: tooltip
+                )
+            }
             scheduleMenuRebuild(verifyingPlaceCode: placeCode)
+            scheduleWeatherRetry(for: placeCode)
         }
     }
     
-    private func fetchObservation(for placeCode: String) async throws -> Observation? {
-        let stationMap: [String: String] = [
-            "vilnius": "vilniaus-ams",
-            "kaunas": "kauno-ams",
-            "klaipeda": "klaipedos-ams",
-            "siauliai": "siauliu-ams",
-            "panevezys": "panevezio-ams",
-            "alisus": "alisiaus-ams",
-            "marijampole": "marijampoles-ams",
-            "telšiai": "telsiu-ams",
-            "utena": "utenos-ams",
-            "jonava": "jonavos-ams",
-        ]
-        
-        guard let stationCode = stationMap[placeCode] else { return nil }
-        let obs = try await weatherService.fetchObservations(for: stationCode)
-        return obs.observations.last
+    private func fetchObservation(coordinates: Coordinates) async -> Observation? {
+        guard let stations = try? await weatherService.fetchStations(),
+              let station = stations.nearest(to: coordinates) else { return nil }
+        guard let response = try? await weatherService.fetchObservations(for: station.code),
+              let latest = response.observations.last else { return nil }
+        return freshObservation(latest)
     }
 
     @objc private func openInBrowser() {
@@ -960,13 +1049,19 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
     @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
         let wasEnabled = launchAtLoginEnabled
         Task {
-            let enabled = await Self.applyLaunchAtLoginToggle(disable: wasEnabled)
-            launchAtLoginEnabled = enabled
-            sender.state = enabled ? .on : .off
+            let result = await Self.applyLaunchAtLoginToggle(disable: wasEnabled)
+            launchAtLoginEnabled = result.enabled
+            sender.state = result.enabled ? .on : .off
+            if result.requiresApproval {
+                Self.openLoginItemsSettings()
+            } else if let error = result.error {
+                showLaunchAtLoginError(error)
+            }
         }
     }
 
-    private nonisolated static func applyLaunchAtLoginToggle(disable: Bool) async -> Bool {
+    private nonisolated static func applyLaunchAtLoginToggle(disable: Bool) async -> (enabled: Bool, requiresApproval: Bool, error: String?) {
+        var errorMessage: String?
         do {
             if disable {
                 try await SMAppService.mainApp.unregister()
@@ -974,13 +1069,36 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
                 try SMAppService.mainApp.register()
             }
         } catch {
-            // Ignore — the returned status below reflects whatever the
-            // actual status ended up being.
+            errorMessage = error.localizedDescription
         }
-        return SMAppService.mainApp.status == .enabled
+        let status = SMAppService.mainApp.status
+        if errorMessage == nil, !disable, status != .enabled, status != .requiresApproval {
+            errorMessage = "Launch at Login could not be enabled."
+        }
+        return (status == .enabled, status == .requiresApproval, errorMessage)
+    }
+
+    private static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private func showLaunchAtLoginError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Could not update Launch at Login"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     // MARK: - NSMenuDelegate
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(openInBrowser) {
+            return currentPlaceCode != nil
+        }
+        return true
+    }
     
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
@@ -997,19 +1115,4 @@ class StatusBarManager: NSObject, NSMenuDelegate, NSSearchFieldDelegate, NSTable
         }
     }
     
-    // MARK: - Time Formatting
-    
-    private func formatTime(_ utcString: String) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        formatter.timeZone = TimeZone(identifier: "UTC")
-        
-        guard let date = formatter.date(from: utcString) else { return "" }
-        
-        let localFormatter = DateFormatter()
-        localFormatter.dateFormat = "HH:mm"
-        localFormatter.timeZone = .current
-        
-        return localFormatter.string(from: date)
-    }
 }
