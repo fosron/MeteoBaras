@@ -20,7 +20,13 @@ A macOS menu bar weather app that displays the current temperature in Celsius us
 
 ## Download
 
-Grab the latest build from the [Releases page](https://github.com/fosron/MeteoBaras/releases) — download the `.zip`, unzip it, and move `MeteoBaras.app` to your Applications folder. The release build is for Apple silicon Macs (arm64) only and will not open on Intel Macs.
+Install with [Homebrew](https://brew.sh/):
+
+```bash
+brew install --cask fosron/tap/meteobaras
+```
+
+Or grab the latest build from the [Releases page](https://github.com/fosron/MeteoBaras/releases) — download the `.zip`, unzip it, and move `MeteoBaras.app` to your Applications folder. The release build is for Apple silicon Macs (arm64) only and will not open on Intel Macs.
 
 This build is signed with an ad-hoc (self) signature rather than a paid Apple Developer ID, so Gatekeeper blocks it on first launch with a "could not verify" warning. The most reliable fix is to clear the quarantine flag from Terminal:
 
